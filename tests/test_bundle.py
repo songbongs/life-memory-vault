@@ -370,6 +370,188 @@ def test_reclassify_child_updates_child_marker_only():
     assert kid["structured"] == "40_Notes/Saves/Remotion — React로 영상 만드는 도구.md", kid
 
 
+LATE = """< BGM 및 효과음 >
+
+① Mixkit
+감성적인 BGM
+https://mixkit.co/free-stock-music/
+
+② Freesound
+환경음
+https://freesound.org"""
+
+
+def _music_lint(vault, cfg):
+    """rule lint가 '음악'으로 분류한 것처럼 만든다 (나누기를 안 거친 상태)."""
+    orig = mem.classify
+    mem.classify = lambda body, meta, rules: {"memory_type": "song", "folder": "40_Notes/Music",
+                                              "confidence": "low", "needs_review": False}
+    try:
+        lint(cfg)
+    finally:
+        mem.classify = orig
+
+
+def split(cfg, apply, note="", titles=None, since=mem.BUNDLE_SWEEP_SINCE, keep_one=""):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        mem.bundle_split(argparse.Namespace(note=note, since=since, title_for=titles, apply=apply,
+                                            keep_one=keep_one), cfg)
+    return json.loads(buf.getvalue())
+
+
+def test_reclassify_to_save_splits_bundle():
+    vault, cfg, cfgp = setup()
+    (vault / "40_Notes/Music").mkdir(parents=True, exist_ok=True)
+    raw(vault, "2026-12-02-220239-BGM 및 효과음.md", LATE)
+    _music_lint(vault, cfg)
+    note = next(d["structured"] for _, d in markers(vault) if d.get("structured", "").startswith("40_Notes/Music/"))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        mem.reclassify(argparse.Namespace(note=note, type="save", signal="", folder="", title="", apply=True), cfg, cfgp)
+    out = json.loads(buf.getvalue())
+    assert out["bundle_split"] and len(out["bundle_split"]["children"]) == 2, out
+    b = next(d for _, d in markers(vault) if d.get("bundle"))
+    assert b["structured"].startswith("40_Notes/Saves/") and b.get("bundle_backfilled_at")
+    assert len([d for _, d in markers(vault) if d.get("bundle_url")]) == 2
+    btext = (vault / b["structured"]).read_text(encoding="utf-8")
+    assert btext.index("## 링크별 노트") < btext.index("## Extracted note")
+
+
+def test_sweep_splits_late_save_note_and_is_idempotent():
+    vault, cfg, _ = setup()
+    raw(vault, "2026-12-02-220239-BGM 및 효과음.md", LATE)
+    _music_lint(vault, cfg)
+    # 밤 AI 정리가 직접 '저장'으로 옮긴 상태 (reclassify를 안 거친다)
+    mk, d = next((p, d) for p, d in markers(vault) if d.get("structured"))
+    old = vault / d["structured"]
+    new_rel = "40_Notes/Saves/무료 BGM 사이트.md"
+    (vault / new_rel).write_text(old.read_text(encoding="utf-8").replace('memory_type: "song"', 'memory_type: "save"'), encoding="utf-8")
+    old.unlink()
+    d["structured"] = new_rel
+    d["lint_method"] = "ai"
+    mk.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    pre = split(cfg, apply=False)
+    assert pre["dry_run"] and len(pre["split"]) == 1 and len(pre["split"][0]["links"]) == 2, pre
+    assert len(markers(vault)) == 1, "미리보기는 아무것도 쓰면 안 된다"
+    out = split(cfg, apply=True, titles=["https://freesound.org=Freesound — 환경음 모음"])
+    assert len(out["split"][0]["children"]) == 2, out
+    assert "Freesound — 환경음 모음.md" in saves(vault)
+    assert split(cfg, apply=True)["split"] == [], "두 번째 실행은 아무것도 안 해야 한다"
+
+
+def test_bundle_skip_marker_is_never_split():
+    vault, cfg, _ = setup()
+    raw(vault, "2026-12-02-220239-BGM 및 효과음.md", LATE)
+    _music_lint(vault, cfg)
+    mk, d = next((p, d) for p, d in markers(vault) if d.get("structured"))
+    old = vault / d["structured"]
+    new_rel = "40_Notes/Saves/도구 하나.md"
+    (vault / new_rel).write_text(old.read_text(encoding="utf-8").replace('memory_type: "song"', 'memory_type: "save"'), encoding="utf-8")
+    old.unlink()
+    d["structured"] = new_rel
+    d["bundle_skip"] = "도구 1개 + 참고 링크"
+    mk.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    assert split(cfg, apply=False)["split"] == []
+    assert split(cfg, apply=False, note=new_rel)["split"] == []
+
+
+def test_sweep_skips_old_notes_and_summary_links():
+    vault, cfg, _ = setup()
+    raw(vault, "2026-12-02-220239-BGM 및 효과음.md", LATE)
+    _music_lint(vault, cfg)
+    mk, d = next((p, d) for p, d in markers(vault) if d.get("structured"))
+    old = vault / d["structured"]
+    new_rel = "40_Notes/Saves/옛 메모.md"
+    (vault / new_rel).write_text(old.read_text(encoding="utf-8").replace('memory_type: "song"', 'memory_type: "save"'), encoding="utf-8")
+    old.unlink()
+    d["structured"] = new_rel
+    d["processed_at"] = "2026-08-18T22:00:04+09:00"  # 규칙 전 메모
+    mk.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    assert split(cfg, apply=False)["split"] == [], "11-24 전 메모는 자동으로 나누지 않는다"
+    assert len(split(cfg, apply=False, note=new_rel)["split"]) == 1, "--note로 지목하면 나눈다"
+    # 링크 1개 + 요약 블록·관련 칸에만 다른 링크 → 나누지 않는다
+    one = "# 하나\n\n## Extracted note\n\nhttps://a.example/x\n\n## 관련\n\n- https://b.example/y\n"
+    assert mem.bundle_items(mem._extracted_section(one)) and len(mem.bundle_items(mem._extracted_section(one))) == 1
+
+
+def test_split_old_two_link_memo_does_not_point_child_at_itself():
+    vault, cfg, _ = setup()
+    body = "Seekstone\nhttps://github.com/shaqmughal/seekstone\n\n디자인 도구 MCP\nhttps://github.com/PyModel/designer-skill"
+    raw(vault, "2026-08-18-200127-Seekstone.md", body)
+    lint(cfg)  # 지금 규칙이면 바로 나뉜다 — 옛 상태(나뉘지 않은 2링크 메모)로 되돌린다
+    mk, d = next((p, d) for p, d in markers(vault) if d.get("bundle"))
+    for p, kd in markers(vault):
+        if kd.get("bundle_url"):
+            (vault / kd["structured"]).unlink()
+            p.unlink()
+    for k in ("bundle", "bundle_children"):
+        d.pop(k, None)
+    d["enrichment"] = {"status": "summarized", "url_normalized": "https://github.com/shaqmughal/seekstone",
+                       "extra_urls": ["https://github.com/PyModel/designer-skill"]}
+    note = vault / d["structured"]
+    t = note.read_text(encoding="utf-8")
+    note.write_text(t[:t.index("## 링크별 노트")] + t[t.index("## Extracted note"):], encoding="utf-8")
+    mk.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    out = split(cfg, apply=True, note=d["structured"])
+    kids = out["split"][0]["children"]
+    assert len(kids) == 2 and not any(k["existing"] for k in kids), out
+    assert all(k["note"] != d["structured"] for k in kids)
+
+
+ONE_TOOL = """모두의AI 디자인 시스템 공유합니다.
+
+컴포넌트는
+https://lucianlabs.dev/en/uxui-prompt
+사이트에서 확인이 가능합니다.
+
+모두의AI 디자인 시스템 v1.1
+https://claude.ai/artifact/FHs4PKGzhptof1dtZAGPGk"""
+
+
+def test_keep_one_undoes_fresh_split():
+    """D-030: 주소가 여러 개여도 사실상 도구 하나면 한 노트로 — 이미 나뉜 것도 되돌린다."""
+    vault, cfg, _ = setup()
+    raw(vault, "2026-12-12-111644-모두의AI.md", ONE_TOOL)
+    orig = mem.classify
+    mem.classify = lambda body, meta, rules: {"memory_type": "save", "folder": "40_Notes/Saves",
+                                              "confidence": "medium", "needs_review": False}
+    try:
+        lint(cfg)
+    finally:
+        mem.classify = orig
+    b = next(d for _, d in markers(vault) if d.get("bundle"))
+    kids = [d["structured"] for _, d in markers(vault) if d.get("bundle_url")]
+    assert len(kids) == 2
+    moc = vault / "90_System/Index/Ideas-MOC.md"
+    moc.parent.mkdir(parents=True, exist_ok=True)
+    moc.write_text(f"# MOC\n\n- [[{kids[0][:-3]}|x]]\n- [[40_Notes/Saves/other]]\n", encoding="utf-8")
+    pre = split(cfg, apply=False, note=b["structured"], keep_one="도구 1개 + 참고 링크")
+    assert pre["dry_run"] and len(pre["keep_one"]["children"]) == 2
+    assert len(markers(vault)) == 3, "미리보기는 쓰지 않는다"
+    out = split(cfg, apply=True, note=b["structured"], keep_one="도구 1개 + 참고 링크")["keep_one"]
+    assert len(out["moved_to_trash"]) == 2, out
+    ms = markers(vault)
+    assert len(ms) == 1 and ms[0][1]["bundle_skip"] == "도구 1개 + 참고 링크"
+    assert not ms[0][1].get("bundle") and "enrichment" not in ms[0][1], "첫 링크 요약을 다시 받아야 한다"
+    assert saves(vault) == [Path(b["structured"]).name]
+    assert "## 링크별 노트" not in (vault / b["structured"]).read_text(encoding="utf-8")
+    assert len(list((vault / ".trash").rglob("*.md"))) == 2
+    mtxt = moc.read_text(encoding="utf-8")
+    assert kids[0][:-3] not in mtxt and "other" in mtxt
+    assert split(cfg, apply=True)["split"] == [], "밤 쓸기가 다시 나누면 안 된다"
+
+
+def test_keep_one_on_unsplit_note_only_marks():
+    vault, cfg, _ = setup()
+    raw(vault, "2026-12-02-220239-BGM 및 효과음.md", LATE)
+    _music_lint(vault, cfg)
+    mk, d = next((p, d) for p, d in markers(vault) if d.get("structured"))
+    out = split(cfg, apply=True, note=d["structured"], keep_one="하나")["keep_one"]
+    assert out["was_split"] is False and out["moved_to_trash"] == []
+    assert json.loads(mk.read_text(encoding="utf-8"))["bundle_skip"] == "하나"
+
+
 TESTS = [v for k, v in list(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

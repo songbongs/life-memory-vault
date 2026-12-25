@@ -129,6 +129,15 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001
         log(f"config read failed: {exc}")
 
+    # 뒤늦게 'save'가 된 여러 링크 메모 나누기 (2026-12-25). 어젯밤 AI 정리가 음악→저장처럼
+    # 옮긴 메모는 rule lint의 묶음 나누기를 거치지 않는다. enrich 앞에 둬야 링크별 노트가 오늘 요약된다.
+    try:
+        res = run_json([str(MEM), "bundle-split", "--apply"])
+        if res.get("split"):
+            log(f"bundle-split: {[(s.get('note'), len(s.get('links', []))) for s in res['split']]}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"bundle-split failed: {exc}")
+
     # enrich (Track A): extract URL memos. trafilatura only — no agent auth needed here.
     # Korean summary is a separate AI job (23:00 batch). Isolated so enrich failure
     # never masks lint success.

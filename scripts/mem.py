@@ -953,7 +953,12 @@ def write_bundle_children(vault: Path, processed_root: Path, raw_rel: str, raw_l
         if it["desc"]:
             lines += [it["desc"], ""]
         lines.append(it["url"])
-        path = create_structured_note(vault, "40_Notes/Saves", it["title"], fields, "\n".join(lines) + "\n", on_conflict="unique")
+        title = it["title"]
+        # 묶음 노트와 제목이 같으면 source_raw도 같아서 묶음 노트를 덮어쓴다 (2026-12-25 발견)
+        if unicodedata.normalize("NFC", f"40_Notes/Saves/{safe_name(title)}.md") == unicodedata.normalize("NFC", bundle_rel):
+            title = safe_name(f"{title} ({_url_slug(it['url'])})", _url_slug(it["url"]))
+            lines[0] = f"# {title}"
+        path = create_structured_note(vault, "40_Notes/Saves", title, fields, "\n".join(lines) + "\n", on_conflict="unique")
         child_rel = relative_to_vault(path, vault)
         atomic_write_text(mk, json.dumps({
             "raw": raw_rel,
@@ -968,6 +973,200 @@ def write_bundle_children(vault: Path, processed_root: Path, raw_rel: str, raw_l
         url_notes[key] = child_rel
         out.append({"note": child_rel, "title": Path(child_rel).stem, "existing": ""})
     return out
+
+
+# 나중에 '저장'이 된 메모 나누기 (2026-12-25 사용자 결정 "둘 다 해줘").
+# 묶음 나누기는 rule lint가 처음 'save'로 분류할 때만 돌았다. 밤 AI 정리나 reclassify로 뒤늦게
+# 'save'가 된 메모(예: 12/02 BGM 6곳, 처음엔 음악)는 링크가 여러 개여도 한 노트로 남았다.
+# 자동 쓸기는 이 규칙이 생긴 11-24 이후 메모만 본다 — 그 전 옛 메모는 사용자가 하나씩 정한다(D-027).
+BUNDLE_SWEEP_SINCE = "2026-11-24"
+
+
+def _extracted_section(body: str) -> str:
+    """노트의 `## Extracted note` 본문만 (요약 블록·`## 관련` 등은 뺀다 — 그 안의 링크는 원문 링크가 아니다)."""
+    m = re.search(r"^## Extracted note\s*$", body, flags=re.M)
+    if not m:
+        return ""
+    rest = body[m.end():]
+    cut = [x.start() for x in (re.search(r"^## ", rest, flags=re.M), re.search(r"^<!-- enrich:begin", rest, flags=re.M)) if x]
+    return rest[:min(cut)] if cut else rest
+
+
+def split_saved_note(vault: Path, processed_root: Path, mk_path: Path, apply: bool,
+                     url_notes: dict[str, str] | None = None,
+                     titles: dict[str, str] | None = None) -> dict[str, Any] | None:
+    """이미 정리된 'save' 노트 하나를 묶음 노트 + 링크별 노트로 나눈다. 나눌 게 없으면 None.
+
+    11-25 소급 분리(D-027)와 같은 모양: 옛 노트가 묶음 노트가 되고(`## 링크별 노트` 추가,
+    마커 bundle·bundle_children·bundle_backfilled_at), 옛 첫 링크 요약 블록은 그대로 둔다.
+    titles: 링크 → 링크별 노트 제목 (미리보기에서 사람이 짧게 고친 것).
+    """
+    d = json.loads(mk_path.read_text(encoding="utf-8"))
+    st = d.get("structured")
+    # bundle_skip: 사람이 "나누지 않음"으로 정한 메모 (도구 1개 + 참고 링크 등, 2026-12-25)
+    if (not st or d.get("bundle") or d.get("bundle_url") or d.get("bundle_skip") or d.get("duplicate_of")
+            or d.get("merged_into") or d.get("structured_deleted")):
+        return None
+    note = vault / st
+    if not note.exists():
+        return None
+    text = note.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(text)
+    if meta.get("memory_type") != "save":
+        return None
+    items = bundle_items(_extracted_section(body))
+    if len(items) < BUNDLE_MIN_URLS:
+        return None
+    for it in items:
+        t = (titles or {}).get(it["url"])
+        if t:
+            it["title"] = safe_name(t, _url_slug(it["url"]))
+    plan = {"note": st, "links": [{"url": it["url"], "title": it["title"]} for it in items]}
+    if not apply:
+        return plan
+    if url_notes is None:
+        url_notes = existing_url_notes(processed_root)
+    # 이 노트 자신은 '그 링크의 기존 노트'가 아니다 (옛 2링크 메모는 첫 링크의 노트로 잡힌다)
+    nst = unicodedata.normalize("NFC", st)
+    for k in [k for k, v in url_notes.items() if v == nst]:
+        del url_notes[k]  # 제자리에서 지운다 — 이번 실행에서 만든 링크별 노트가 다음 노트에도 보이게
+    raw_rel = d.get("raw", "")
+    source_raw = meta.get("source_raw", "")
+    if isinstance(source_raw, list):
+        source_raw = source_raw[0] if source_raw else ""
+    raw_link = source_raw or f"[[{raw_rel[:-3] if raw_rel.endswith('.md') else raw_rel}]]"
+    captured = ""
+    raw_path = vault / raw_rel
+    if raw_rel and raw_path.exists():
+        captured = parse_frontmatter(raw_path.read_text(encoding="utf-8"))[0].get("captured_at", "")
+    base_fields = {"memory_type": "save", "source_raw": raw_link, "confidence": "medium",
+                   "needs_review": False, "sensitivity": meta.get("sensitivity", "normal"), "dates": []}
+    children = write_bundle_children(vault, processed_root, raw_rel, raw_link, st, items, base_fields,
+                                     url_notes, captured or d.get("processed_at", ""))
+    listing = [BUNDLE_SECTION, ""] + [
+        f"- {_wikilink(c['note'], c['title'])}" + (" (이미 있던 노트)" if c["existing"] else "")
+        for c in children]
+    text_now = note.read_text(encoding="utf-8")
+    atomic_write_text(note, text_now.replace("\n## Extracted note\n", "\n" + "\n".join(listing) + "\n\n## Extracted note\n", 1))
+    d["bundle"] = True
+    d["bundle_children"] = [c["note"] for c in children]
+    d["bundle_backfilled_at"] = now_local().isoformat(timespec="seconds")
+    atomic_write_text(mk_path, json.dumps(d, ensure_ascii=False, indent=2))
+    plan["children"] = [{"note": c["note"], "existing": bool(c["existing"])} for c in children]
+    return plan
+
+
+def keep_one_note(vault: Path, processed_root: Path, mk_path: Path, reason: str, apply: bool) -> dict[str, Any]:
+    """주소가 여러 개여도 사실상 도구 하나인 메모를 한 노트로 둔다 (2026-12-26 사용자 결정 D-030).
+
+    아직 안 나뉜 노트면 마커에 `bundle_skip`만 적는다. 이미 나뉘었으면 되돌린다: 이 묶음 때문에 새로
+    생긴 링크별 노트·마커는 볼트 `.trash/bundle-keep-one-<날짜>/`로 옮기고(삭제 아님), 다른 노트가
+    그 노트를 가리키던 링크는 원래 노트로 돌리거나(MOC 줄은 뺀다), 묶음 노트의 `## 링크별 노트` 절과
+    묶음 표시를 지운다. 원래부터 있던 노트(「다시 만남」으로만 연결된 것)는 건드리지 않는다.
+    """
+    nfc = lambda s: unicodedata.normalize("NFC", s or "")  # noqa: E731
+    d = json.loads(mk_path.read_text(encoding="utf-8"))
+    st = d.get("structured", "")
+    out: dict[str, Any] = {"note": st, "was_split": bool(d.get("bundle")), "moved_to_trash": [], "links_fixed": 0}
+    kids: list[tuple[Path, dict[str, Any]]] = []
+    if d.get("bundle"):
+        for cand in processed_root.glob("*.json"):
+            try:
+                kd = json.loads(cand.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                continue
+            if kd.get("bundle_url") and nfc(kd.get("bundle_parent")) == nfc(st) and kd.get("raw") == d.get("raw"):
+                kids.append((cand, kd))
+    out["children"] = [kd.get("structured") for _, kd in kids]
+    if not apply:
+        return out
+    trash = vault / ".trash" / f"bundle-keep-one-{now_local().strftime('%Y%m%d')}"
+    parent_link = st[:-3] if st.endswith(".md") else st
+    for cand, kd in kids:
+        child = kd.get("structured", "")
+        cpath = vault / child
+        child_link = child[:-3] if child.endswith(".md") else child
+        for md in vault.rglob("*.md"):
+            if ".trash" in md.parts or nfc(relative_to_vault(md, vault)) in (nfc(child), nfc(st)):
+                continue
+            try:
+                txt = md.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if f"[[{child_link}" not in txt:
+                continue
+            if md.name.endswith("-MOC.md"):
+                new = "\n".join(l for l in txt.split("\n") if f"[[{child_link}" not in l)
+            else:
+                new = re.sub(r"\[\[" + re.escape(child_link) + r"(\.md)?(\|[^\]]*)?\]\]", f"[[{parent_link}]]", txt)
+            if new != txt:
+                atomic_write_text(md, new)
+                out["links_fixed"] += 1
+        trash.mkdir(parents=True, exist_ok=True)
+        if cpath.exists():
+            shutil.move(str(cpath), str(trash / cpath.name))
+        shutil.move(str(cand), str(trash / cand.name))
+        out["moved_to_trash"].append(child)
+    note = vault / st
+    if note.exists():
+        txt = note.read_text(encoding="utf-8")
+        new = re.sub(r"\n" + re.escape(BUNDLE_SECTION) + r"\n.*?(?=\n## Extracted note\n)", "", txt, count=1, flags=re.S)
+        if new != txt:
+            atomic_write_text(note, new)
+    for k in ("bundle", "bundle_children", "bundle_backfilled_at"):
+        d.pop(k, None)
+    if (d.get("enrichment") or {}).get("reason") == "bundle":
+        d.pop("enrichment")  # 묶음이라 건너뛴 요약 → 이제 한 노트로서 첫 링크를 요약받게
+    d["bundle_skip"] = reason
+    atomic_write_text(mk_path, json.dumps(d, ensure_ascii=False, indent=2))
+    return out
+
+
+def bundle_split(args: argparse.Namespace, config: dict[str, Any]) -> None:
+    """`bundle-split`: 노트 하나(--note) 또는 11-24 이후 메모 전체(기본)를 나눈다. 기본 미리보기.
+    `--keep-one 이유`: 그 노트(--note 필수)를 나누지 않고 한 노트로 둔다 (이미 나뉘었으면 되돌림)."""
+    nfc = lambda s: unicodedata.normalize("NFC", s or "")  # noqa: E731
+    vault = vault_path(config)
+    processed_root = vault / rel(config, "processedFolder", "00_Inbox/Processed")
+    if getattr(args, "keep_one", ""):
+        if not args.note:
+            raise SystemExit("--keep-one은 --note와 함께 쓴다")
+        mk = next((p for p in sorted(processed_root.glob("*.json"))
+                   if nfc(json.loads(p.read_text(encoding="utf-8")).get("structured")) == nfc(args.note)
+                   and not json.loads(p.read_text(encoding="utf-8")).get("bundle_url")), None)
+        if mk is None:
+            raise SystemExit(f"마커를 못 찾음: {args.note}")
+        r = keep_one_note(vault, processed_root, mk, args.keep_one, args.apply)
+        print(json.dumps({"dry_run": not args.apply, "keep_one": r}, ensure_ascii=False, indent=2))
+        return
+    titles = {}
+    for t in args.title_for or []:
+        url, _, title = t.partition("=")
+        if title:
+            titles[url.strip()] = title.strip()
+    targets: list[Path] = []
+    for mk in sorted(processed_root.glob("*.json")):
+        try:
+            d = json.loads(mk.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        st = nfc(d.get("structured"))
+        if args.note:
+            if st == nfc(args.note):
+                targets.append(mk)
+        elif st.startswith("40_Notes/Saves/") and str(d.get("processed_at", "")) >= args.since:
+            targets.append(mk)
+    url_notes = existing_url_notes(processed_root) if args.apply else None
+    done = []
+    for mk in targets:
+        try:
+            r = split_saved_note(vault, processed_root, mk, args.apply, url_notes, titles)
+        except (ValueError, OSError) as exc:
+            r = {"marker": mk.name, "error": str(exc)[:200]}
+        if r:
+            done.append(r)
+    print(json.dumps({"dry_run": not args.apply, "checked": len(targets), "split": done},
+                     ensure_ascii=False, indent=2))
 
 
 def lint_vault(args: argparse.Namespace, config: dict[str, Any]) -> None:
@@ -1754,9 +1953,17 @@ def reclassify(args: argparse.Namespace, config: dict[str, Any], config_path: Pa
         except Exception as exc:  # noqa: BLE001
             decision = {"recorded": False, "error": str(exc)[:200]}
 
+    # 6) 'save'가 됐고 링크가 여러 개면 묶음으로 나눈다 (2026-12-25). 링크별 노트는 건너뛴다.
+    bundle_result: dict[str, Any] | None = None
+    if new_type == "save" and mk is not None and mk.exists():
+        try:
+            bundle_result = split_saved_note(vault, processed_dir, mk, apply=True)
+        except (ValueError, OSError) as exc:
+            bundle_result = {"error": str(exc)[:200]}
+
     print(json.dumps({"reclassified": old_rel, "to": new_rel, "memory_type": new_type,
                       "marker_updated": marker_updated, "links_updated": links_updated,
-                      "h1_updated": h1_updated,
+                      "h1_updated": h1_updated, "bundle_split": bundle_result,
                       "backup": backup, "decision": decision}, ensure_ascii=False, indent=2))
 
 
@@ -1804,6 +2011,13 @@ def build_parser() -> argparse.ArgumentParser:
     recl.add_argument("--folder", default="", help="대상 폴더 (기본: 타입별 기본 폴더)")
     recl.add_argument("--title", default="", help="제목 변경 (기본: 기존 파일명 유지)")
     recl.add_argument("--apply", action="store_true", help="실제 적용. 기본은 dry-run 보고.")
+
+    bsplit = sub.add_parser("bundle-split", help="뒤늦게 'save'가 된 여러 링크 메모를 묶음+링크별 노트로 나눔 (기본 미리보기)")
+    bsplit.add_argument("--note", default="", help="이 노트 하나만 (볼트 상대 경로). 없으면 --since 이후 메모 전체")
+    bsplit.add_argument("--since", default=BUNDLE_SWEEP_SINCE, help=f"자동 쓸기 시작일 (기본 {BUNDLE_SWEEP_SINCE}, 규칙이 생긴 날)")
+    bsplit.add_argument("--title-for", action="append", metavar="URL=제목", help="링크별 노트 제목 지정 (여러 번 가능)")
+    bsplit.add_argument("--keep-one", default="", metavar="이유", help="사실상 도구 하나 → 나누지 않음(이미 나뉘었으면 되돌림). --note 필수 (D-030)")
+    bsplit.add_argument("--apply", action="store_true", help="실제 적용. 기본은 미리보기.")
 
     enrich_p = sub.add_parser("enrich", help="URL 메모에 제목/대표이미지/발췌를 보강 (트랙 A)")
     enrich_grp = enrich_p.add_mutually_exclusive_group()
@@ -1888,6 +2102,8 @@ def main() -> None:
         dedup_markers(args, config)
     elif args.command == "reclassify":
         reclassify(args, config, config_path)
+    elif args.command == "bundle-split":
+        bundle_split(args, config)
     elif args.command == "enrich":
         from enrich import enrich_vault
         enrich_vault(args, config)
